@@ -100,7 +100,7 @@ function publishDiagnostics(uri: string): void {
   send({
     jsonrpc: '2.0',
     method: 'textDocument/publishDiagnostics',
-    params: { uri, diagnostics: computeDiagnostics(doc.text) },
+    params: { uri, diagnostics: computeDiagnostics(doc.text, uri) },
   });
 }
 

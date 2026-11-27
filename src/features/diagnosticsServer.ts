@@ -25,7 +25,7 @@ export function registerDiagnostics(
         connection.sendDiagnostics({
           uri,
           // Feature modules use plain numeric severities; both values match LSP.
-          diagnostics: computeDiagnostics(doc.getText()) as never,
+          diagnostics: computeDiagnostics(doc.getText(), uri) as never,
         });
       }, 300),
     );

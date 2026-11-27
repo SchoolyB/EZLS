@@ -90,7 +90,7 @@ export function provideInlayHints(
 
   // Show compiler diagnostics as inlay hints at end of line (merged per line).
   try {
-    const diags = computeDiagnostics(text);
+    const diags = computeDiagnostics(text, params.textDocument.uri);
     const byLine = new Map<number, typeof diags>();
     for (const d of diags) {
       if (d.severity !== DiagnosticSeverity.Error && d.severity !== DiagnosticSeverity.Warning) continue;
