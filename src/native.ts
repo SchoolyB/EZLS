@@ -149,11 +149,11 @@ function dispatch(method: string, params: any): unknown {
     case 'shutdown':
       return null;
     case 'textDocument/completion':
-      return provideCompletion(params, store);
+      return provideCompletion(params, store as any);
     case 'textDocument/hover':
-      return provideHover(params, store);
+      return provideHover(params, store as any);
     case 'textDocument/definition':
-      return provideDefinition(params, store);
+      return provideDefinition(params, store as any);
     case 'textDocument/documentSymbol':
       return provideDocumentSymbols(params, store);
     case 'textDocument/references':

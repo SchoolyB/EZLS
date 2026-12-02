@@ -30,6 +30,8 @@ export interface GraySymbol {
   type?: string;           // parsed Grayscale type for mut/const/parameter declarations
   enumMembers?: EnumMember[];
   structFields?: StructField[];
+  /** Functions declared inside a struct body. */
+  structFunctions?: GraySymbol[];
   params?: FuncParam[];
   /** Return signature as written, e.g. `i64` or `(quotient i64, remainder i64)`. */
   returns?: string;
@@ -82,12 +84,12 @@ const NON_DECL_HEADS = new Set([
   'return', 'for', 'for_each', 'if', 'when', 'switch', 'otherwise', 'else', 'or',
   'elif', 'is', 'case', 'default', 'break', 'continue', 'loop', 'while',
   'as_long_as', 'import', 'use', 'using', 'ensure', 'defer', 'new', 'and',
-  'const', 'mut', 'do', 'fn', 'func', 'alias', 'private', 'unsafe', 'range', 'cast',
+  'const', 'mut', 'do', 'fn', 'func', 'alias', 'distinct', 'generic', 'private', 'unsafe', 'range', 'cast',
   'in', 'not_in', 'println', 'print', 'eprintln', 'eprint', 'extern',
 ]);
 const STRUCT_PATTERN = /^\s*(?:private\s+)?const\s+([A-Za-z][A-Za-z0-9_]*)\s+struct\b/;
 const ENUM_PATTERN   = /^\s*(?:private\s+)?const\s+([A-Za-z][A-Za-z0-9_]*)\s+enum\b/;
-const ALIAS_PATTERN  = /^\s*(?:private\s+)?alias\s+([A-Za-z][A-Za-z0-9_]*)\s*=\s*(.+?)\s*$/;
+const ALIAS_PATTERN  = /^\s*(?:private\s+)?(?:distinct\s+)?alias\s+([A-Za-z][A-Za-z0-9_]*)\s*=\s*(.+?)\s*$/;
 // Tagged-enum destructuring: `is Shape.Circle(radius)` or `is .Circle(radius)`
 const IS_PATTERN     = /^\s*(?:is|case)\s+(?:([A-Za-z][A-Za-z0-9_]*)\s*)?\.([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/;
 
@@ -112,7 +114,7 @@ function extractType(line: string): string | undefined {
 
   // Match the type token: could be [T], [[T]], [T,N], map[K:V], ^T, or a bare identifier
   const typeMatch = afterName.match(
-    /^(\[\[.*?\]\]|\[.*?\]|map\[[^\]]*\]|\^?[A-Za-z][A-Za-z0-9_]*(?:\[[^\]]*\])?)/,
+    /^(\[\[.*?\]\]|\[.*?\]|map\[[^\]]*\]|\^?[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)?(?:\[[^\]]*\])?)/,
   );
   if (!typeMatch) return undefined;
 
@@ -128,7 +130,7 @@ function extractType(line: string): string | undefined {
 function extractTypeAfter(afterNames: string): string | undefined {
   const s = afterNames.trim();
   const mt = s.match(
-    /^(\[\[.*?\]\]|\[.*?\]|map\[[^\]]*\]|\^?[A-Za-z][A-Za-z0-9_]*(?:\[[^\]]*\])?)/,
+    /^(\[\[.*?\]\]|\[.*?\]|map\[[^\]]*\]|\^?[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)?(?:\[[^\]]*\])?)/,
   );
   return mt ? mt[1].trim() : undefined;
 }
@@ -165,8 +167,8 @@ function splitTopLevel(text: string): string[] {
  * Parse a function parameter list into names, types, and defaults.
  *
  * Handles grouped names sharing a type (`a, b i64`), defaults
- * (`port i64 = 8080`), reference params (`&buf [u8]`), wildcard types
- * (`x ?`), and type parameters (`T <?>`).
+ * (`port i64 = 8080`), reference params (`&buf [u8]`), and type
+ * parameters (`T generic`).
  */
 function parseParams(list: string): FuncParam[] {
   const params: FuncParam[] = [];
@@ -386,6 +388,31 @@ function scanEnumMembers(body: string[]): EnumMember[] {
   return members;
 }
 
+function scanStructFunctions(body: string[], firstLine: number): GraySymbol[] {
+  const functions: GraySymbol[] = [];
+  // Depth relative to the struct body, so nested bodies are skipped.
+  let depth = 0;
+  body.forEach((line, offset) => {
+    const m = depth === 0 ? FUNC_PATTERN.exec(line) : null;
+    if (m) {
+      const declaration = line.trim().replace(/\/\/.*$/, '').trim().replace(/\s*\{.*$/, '');
+      const sig = parseSignature(line);
+      functions.push({
+        name: m[1],
+        kind: 'function',
+        line: firstLine + offset,
+        char: line.indexOf(m[1]),
+        declaration,
+        params: sig.params,
+        returns: sig.returns,
+      });
+    }
+    depth += (line.match(/\{/g) || []).length - (line.match(/\}/g) || []).length;
+    if (depth < 0) depth = 0;
+  });
+  return functions;
+}
+
 function scanStructFields(body: string[]): StructField[] {
   const fields: StructField[] = [];
   // Depth relative to the struct body, so nested struct-function bodies are skipped.
@@ -510,7 +537,7 @@ export function scanSymbols(text: string): GraySymbol[] {
 
       if ((m = STRUCT_PATTERN.exec(line))) {
         const name = m[1];
-        const { content } = scanBlock(lines, i);
+        const { content, endLine } = scanBlock(lines, i);
         const fields = scanStructFields(content);
         symbols.push({
           name,
@@ -519,6 +546,7 @@ export function scanSymbols(text: string): GraySymbol[] {
           char: line.indexOf(name),
           declaration: sourceLines[i].trim(),
           structFields: fields,
+          structFunctions: scanStructFunctions(content, endLine === i ? i : i + 1),
         });
       } else if ((m = ENUM_PATTERN.exec(line))) {
         const name = m[1];
@@ -700,27 +728,6 @@ export function implicitVariantAt(text: string, position: Position): string | nu
 }
 
 /**
- * If the cursor is on a wildcard type, return its doc key.
- *
- * Returns `'<?>'` when the cursor sits inside a `<?>` type-parameter
- * annotation, `'?'` for a bare wildcard type, and null otherwise.
- */
-export function wildcardAt(text: string, position: Position): string | null {
-  const lines = text.split('\n');
-  if (position.line >= lines.length) return null;
-  const line = lines[position.line];
-  const ch = position.character;
-
-  // The cursor may sit on either side of the character it refers to.
-  for (const i of [ch, ch - 1]) {
-    if (i < 0 || i >= line.length || line[i] !== '?') continue;
-    if (line[i - 1] === '<' && line[i + 1] === '>') return '<?>';
-    return '?';
-  }
-  return null;
-}
-
-/**
  * If the cursor is on an attribute name, return the attribute key including the
  * hash (e.g. `#discard`). Handles both the stacked form (`#discard`) and the
  * single-line container form (`#[doc("x"), json]`). Returns null otherwise.
@@ -776,6 +783,83 @@ export function wordAt(text: string, position: Position): string {
 }
 
 /**
+ * True when the word under the cursor is used as a module: `name.member`, or
+ * anywhere on an `import` line. A word after a `.` is a member, not a module.
+ */
+export function isModuleReference(text: string, position: Position): boolean {
+  const line = text.split('\n')[position.line] ?? '';
+  let start = position.character;
+  let end = position.character;
+  while (start > 0 && /[A-Za-z0-9_]/.test(line[start - 1])) start--;
+  while (end < line.length && /[A-Za-z0-9_]/.test(line[end])) end++;
+  if (start > 0 && line[start - 1] === '.') return false;
+  return line[end] === '.' || /^\s*import\b/.test(line);
+}
+
+/**
+ * If the cursor is on `field` in `a.b.field`, return the identifiers before it
+ * (`['a', 'b']`) and the field name. Null when the word has no `ident.` before it.
+ */
+export function fieldAccessAt(
+  text: string,
+  position: Position,
+): { chain: string[]; field: string } | null {
+  const line = text.split('\n')[position.line];
+  if (line === undefined) return null;
+  const isWord = (c: string | undefined) => c !== undefined && /[A-Za-z0-9_]/.test(c);
+
+  let start = position.character;
+  let end = position.character;
+  while (isWord(line[start - 1])) start--;
+  while (isWord(line[end])) end++;
+  if (start === end) return null;
+
+  const chain: string[] = [];
+  let cursor = start;
+  while (line[cursor - 1] === '.') {
+    let wordStart = cursor - 1;
+    while (isWord(line[wordStart - 1])) wordStart--;
+    const word = line.slice(wordStart, cursor - 1);
+    if (!word) break;
+    chain.unshift(word);
+    cursor = wordStart;
+  }
+  return chain.length > 0 ? { chain, field: line.slice(start, end) } : null;
+}
+
+/**
+ * If the cursor is on `fn` in `Type.fn(...)` or `module.Type.fn(...)`, return
+ * the parts. Returns null when the word is not preceded by a `Type.` qualifier.
+ */
+export function structFunctionAt(
+  text: string,
+  position: Position,
+): { module?: string; type: string; fn: string } | null {
+  const line = text.split('\n')[position.line];
+  if (line === undefined) return null;
+  const isWord = (c: string | undefined) => c !== undefined && /[A-Za-z0-9_]/.test(c);
+
+  let start = position.character;
+  let end = position.character;
+  while (isWord(line[start - 1])) start--;
+  while (isWord(line[end])) end++;
+  if (start === end || line[start - 1] !== '.') return null;
+
+  let typeStart = start - 1;
+  while (isWord(line[typeStart - 1])) typeStart--;
+  const type = line.slice(typeStart, start - 1);
+  if (!type) return null;
+
+  let module: string | undefined;
+  if (line[typeStart - 1] === '.') {
+    let moduleStart = typeStart - 1;
+    while (isWord(line[moduleStart - 1])) moduleStart--;
+    module = line.slice(moduleStart, typeStart - 1) || undefined;
+  }
+  return { module, type, fn: line.slice(start, end) };
+}
+
+/**
  * If the cursor is on `fn` in `module.fn(...)`, return { module, fn }.
  * Returns null if there is no qualifying module prefix.
  */
@@ -822,6 +906,22 @@ export function moduleWordAt(
  *   cursor on `string` in `mut m map[string:i64]`   → "map[string:i64]"
  *   cursor on `i64`   in `mut m map[string:i64]`    → "map[string:i64]"
  */
+
+
+export function wildcardAt(text: string, position: Position): string | null {
+  const lines = text.split('\n');
+  if (position.line >= lines.length) return null;
+  const line = lines[position.line];
+  const ch = position.character;
+
+  // The cursor may sit on either side of the character it refers to.
+  for (const i of [ch, ch - 1]) {
+    if (i < 0 || i >= line.length || line[i] !== '?') continue;
+    if (line[i - 1] === '<' && line[i + 1] === '>') return '<?>';
+    return '?';
+  }
+  return null;
+}
 export function compositeTypeAt(text: string, position: Position): string | null {
   const lines = text.split('\n');
   if (position.line >= lines.length) return null;

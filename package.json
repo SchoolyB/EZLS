@@ -27,7 +27,8 @@
           "gray"
         ],
         "extensions": [
-          ".gray"
+          ".gray",
+          ".grayscale"
         ],
         "configuration": "./language-configuration.json"
       }

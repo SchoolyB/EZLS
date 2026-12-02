@@ -1,7 +1,17 @@
-import type { CompletionItem, DocumentStore, TextDocumentLike } from '../types';
-import { CompletionItemKind } from '../types';
-import { KEYWORDS, TYPES, BUILTINS, STDLIB_MODULES, ATTRIBUTES, DOCS, MODULE_FUNCTION_DOCS } from '../utils/gray-data';
-import { resolveSymbolAt, scanSymbols } from '../utils/symbols';
+import {
+  CompletionItem,
+  CompletionItemKind,
+  CompletionParams,
+  TextDocuments,
+} from 'vscode-languageserver/node';
+import { TextDocument } from 'vscode-languageserver-textdocument';
+import {
+  KEYWORDS, TYPES, BUILTINS, STDLIB_MODULES, ATTRIBUTES, DOCS, MODULE_FUNCTION_DOCS,
+} from '../utils/gray-data';
+import { GraySymbol, resolveSymbolAt, scanSymbols } from '../utils/symbols';
+import { importedSymbols } from '../utils/imports';
+import { usedModulesAt } from '../utils/using';
+import { fileScopeSymbols } from '../utils/scope';
 
 // Pre-built static completion lists (created once)
 const KEYWORD_ITEMS: CompletionItem[] = KEYWORDS.map(k => ({
@@ -42,32 +52,29 @@ const MODULE_ITEMS: CompletionItem[] = STDLIB_MODULES.map(m => ({
   insertText: m,
 }));
 
-// Static items always available
+// Members of each stdlib module (functions, constants, types), keyed by module name.
+const MODULE_MEMBER_ITEMS = new Map<string, CompletionItem[]>();
+for (const [key, doc] of Object.entries(MODULE_FUNCTION_DOCS)) {
+  const dot = key.indexOf('.');
+  const module = key.slice(0, dot);
+  const name = key.slice(dot + 1);
+  const heading = doc.slice(0, doc.indexOf('—'));
+  const kind = heading.includes('(')
+    ? CompletionItemKind.Function
+    : heading.includes('=')
+      ? CompletionItemKind.Constant
+      : CompletionItemKind.Struct;
+  const items = MODULE_MEMBER_ITEMS.get(module) ?? [];
+  items.push({ label: name, kind, detail: key, documentation: doc });
+  MODULE_MEMBER_ITEMS.set(module, items);
+}
+
 const STATIC_ITEMS: CompletionItem[] = [
   ...KEYWORD_ITEMS,
   ...TYPE_ITEMS,
   ...BUILTIN_ITEMS,
 ];
 
-const MODULE_MEMBER_ITEMS = new Map<string, CompletionItem[]>();
-for (const [key, doc] of Object.entries(MODULE_FUNCTION_DOCS)) {
-  const dot = key.indexOf('.');
-  if (dot <= 0) continue;
-  const mod = key.slice(0, dot);
-  const name = key.slice(dot + 1);
-  if (!MODULE_MEMBER_ITEMS.has(mod)) MODULE_MEMBER_ITEMS.set(mod, []);
-  MODULE_MEMBER_ITEMS.get(mod)!.push({
-    label: name,
-    kind: CompletionItemKind.Function,
-    detail: `${mod}.${name}`,
-    documentation: doc,
-  });
-}
-
-/**
- * Name of the function whose argument list the cursor sits in, or null.
- * Scans back for the innermost unclosed `(`.
- */
 function enclosingCall(prefix: string): string | null {
   let depth = 0;
   for (let i = prefix.length - 1; i >= 0; i--) {
@@ -84,30 +91,40 @@ function enclosingCall(prefix: string): string | null {
   return null;
 }
 
-function getLinePrefix(
-  doc: TextDocumentLike,
-  params: { position: { line: number; character: number } },
-): string {
+function getLinePrefix(doc: TextDocument, params: CompletionParams): string {
   const lines = doc.getText().split('\n');
   const line = lines[params.position.line] ?? '';
   return line.slice(0, params.position.character);
 }
 
-function memberAccessPrefix(prefix: string): string | null {
-  const m = prefix.match(/([A-Za-z_][A-Za-z0-9_]*)\.\w*$/);
-  if (!m) return null;
-  // bare implicit selector `.X` is handled separately
-  if (/(?:^|[\s({\[,:=!<>+\-*/])\.\w*$/.test(prefix)) return null;
-  return m[1];
+function symbolItem(sym: GraySymbol): CompletionItem {
+  return {
+    label: sym.name,
+    kind: sym.kind === 'function'
+      ? CompletionItemKind.Function
+      : sym.kind === 'struct'
+        ? CompletionItemKind.Struct
+        : sym.kind === 'enum'
+          ? CompletionItemKind.Enum
+          : sym.kind === 'alias'
+            ? CompletionItemKind.TypeParameter
+            : sym.kind === 'constant'
+              ? CompletionItemKind.Constant
+              : CompletionItemKind.Variable,
+    detail: `${sym.kind} — ${sym.declaration}`,
+  };
 }
 
-function normalizeTypeName(type: string | undefined): string | null {
-  if (!type) return null;
-  let t = type.trim();
-  t = t.replace(/^\^+/, '').trim();
-  if (!t || t.startsWith('[') || t.startsWith('map[')) return null;
-  const m = t.match(/^([A-Za-z_][A-Za-z0-9_]*)/);
-  return m ? m[1] : null;
+function typeMemberItems(owner: GraySymbol | undefined): CompletionItem[] {
+  if (owner?.kind === 'struct') return (owner.structFunctions ?? []).map(symbolItem);
+  if (owner?.kind === 'enum') {
+    return (owner.enumMembers ?? []).map(mem => ({
+      label: mem.name,
+      kind: CompletionItemKind.EnumMember,
+      detail: `${owner.name}.${mem.name}`,
+    }));
+  }
+  return [];
 }
 
 function importedModules(text: string): Set<string> {
@@ -122,10 +139,9 @@ function importedModules(text: string): Set<string> {
   return set;
 }
 
-function importInsertEdit(text: string, moduleName: string): { range: { start: { line: number; character: number }; end: { line: number; character: number } }; newText: string } {
+function importInsertEdit(text: string, moduleName: string) {
   const lines = text.split('\n');
   let insertLine = 0;
-  // place after leading comments/blank lines and existing import block
   for (let i = 0; i < lines.length; i++) {
     const t = lines[i].trim();
     if (t === '' || t.startsWith('//')) { insertLine = i + 1; continue; }
@@ -139,43 +155,61 @@ function importInsertEdit(text: string, moduleName: string): { range: { start: {
 }
 
 function withAutoImport(items: CompletionItem[], text: string, moduleName: string): CompletionItem[] {
-  const imported = importedModules(text);
-  if (imported.has(moduleName)) return items;
+  if (importedModules(text).has(moduleName)) return items;
   const edit = importInsertEdit(text, moduleName);
   return items.map(it => ({ ...it, additionalTextEdits: [edit], detail: `${it.detail ?? moduleName} (auto-import @${moduleName})` }));
 }
 
+function normalizeTypeName(type: string | undefined): string | null {
+  if (!type) return null;
+  let t = type.trim().replace(/^\^+/, '').trim();
+  if (!t || t.startsWith('[') || t.startsWith('map[')) return null;
+  const m = t.match(/^([A-Za-z_][A-Za-z0-9_]*)/);
+  return m ? m[1] : null;
+}
+
 export function provideCompletion(
-  params: { textDocument: { uri: string }; position: { line: number; character: number } },
-  documents: DocumentStore,
+  params: CompletionParams,
+  documents: TextDocuments<TextDocument>,
 ): CompletionItem[] {
   const doc = documents.get(params.textDocument.uri);
   if (!doc) return [];
 
   const prefix = getLinePrefix(doc, params);
+  const documentText = doc.getText();
+  const openText = (fileUri: string) => documents.get(fileUri)?.getText();
 
-  // Context: after `import @`, `import and use @`, or a comma continuation
-  // of either → suggest module names.
   if (/^\s*import\s+(?:and\s+use\s+)?(?:@\w*\s*,\s*)*@\w*$/.test(prefix)) {
     return MODULE_ITEMS;
   }
 
-  // Context: after `#` → suggest attribute names
   if (/#\w*$/.test(prefix)) {
     return ATTRIBUTE_ITEMS;
   }
 
-  const text = doc.getText();
-  const fileSymbols = scanSymbols(text);
+  // Context: after `module.Type.` or `Type.` → struct functions or enum variants
+  const typeMatch = prefix.match(/(?<![A-Za-z0-9_.])(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*)\.\w*$/);
+  if (typeMatch) {
+    const [, moduleName, typeName] = typeMatch;
+    const owner = moduleName
+      ? importedSymbols(documentText, params.textDocument.uri, moduleName, openText).find(m => m.symbol.name === typeName)?.symbol
+      : scanSymbols(documentText).find(sym => sym.name === typeName && (sym.kind === 'struct' || sym.kind === 'enum'));
+    const items = typeMemberItems(owner);
+    if (items.length > 0) return items;
+  }
 
-  // Context: module or struct member access like `arrays.` / `point.`
-  const base = memberAccessPrefix(prefix);
-  if (base) {
-    const moduleItems = MODULE_MEMBER_ITEMS.get(base);
-    if (moduleItems && moduleItems.length > 0) {
-      return withAutoImport(moduleItems, text, base);
-    }
+  // Context: after `module.` for local import or stdlib module
+  const localMatch = prefix.match(/(?<![A-Za-z0-9_.])([A-Za-z_]\w*)\.\w*$/);
+  if (localMatch) {
+    const base = localMatch[1];
+    const localMembers = importedSymbols(documentText, params.textDocument.uri, base, openText);
+    if (localMembers.length > 0) return localMembers.map(m => symbolItem(m.symbol));
 
+    const stdlibMembers = MODULE_MEMBER_ITEMS.get(base);
+    if (stdlibMembers) return withAutoImport(stdlibMembers, documentText, base);
+
+    // Struct field completion on variable instance: `point.`
+    const fileSymbols = scanSymbols(documentText);
     const baseSym = resolveSymbolAt(base, fileSymbols, params.position);
     const typeName = normalizeTypeName(baseSym?.type);
     if (typeName) {
@@ -193,19 +227,18 @@ export function provideCompletion(
         }));
       }
     }
-    // Unknown member access base: fall through to general completions below.
   }
 
+  const text = documentText;
+  const fileSymbols = scanSymbols(text);
+
   // Context: a bare `.` not preceded by an identifier → implicit enum selector.
-  // Offer every variant declared in the file; the compiler resolves the type.
   if (/(?:^|[\s({\[,:=!<>+\-*/])\.\w*$/.test(prefix)) {
     const variantItems: CompletionItem[] = [];
     for (const sym of fileSymbols) {
       if (sym.kind !== 'enum' || !sym.enumMembers) continue;
       for (const mem of sym.enumMembers) {
-        const payload = mem.payload && mem.payload.length > 0
-          ? `(${mem.payload.join(', ')})`
-          : '';
+        const payload = mem.payload && mem.payload.length > 0 ? `(${mem.payload.join(', ')})` : '';
         variantItems.push({
           label: mem.name,
           kind: CompletionItemKind.EnumMember,
@@ -217,27 +250,8 @@ export function provideCompletion(
     if (variantItems.length > 0) return variantItems;
   }
 
-  const symbolItems: CompletionItem[] = fileSymbols
-    .filter(sym => sym.kind !== 'parameter')
-    .map(sym => ({
-    label: sym.name,
-    kind: sym.kind === 'function'
-      ? CompletionItemKind.Function
-      : sym.kind === 'struct'
-        ? CompletionItemKind.Struct
-        : sym.kind === 'enum'
-          ? CompletionItemKind.Enum
-          : sym.kind === 'alias'
-            ? CompletionItemKind.TypeParameter
-            : sym.kind === 'constant'
-              ? CompletionItemKind.Constant
-              : CompletionItemKind.Variable,
-    detail: `${sym.kind} — ${sym.declaration}`,
-  }));
+  const symbolItems: CompletionItem[] = fileSymbols.map(symbolItem);
 
-  // Context: inside a user function's argument list → offer parameter names as
-  // named arguments. Not offered for builtins or stdlib functions, which do
-  // not support named arguments.
   const namedItems: CompletionItem[] = [];
   const call = enclosingCall(prefix);
   if (call) {
@@ -253,5 +267,12 @@ export function provideCompletion(
     }
   }
 
-  return [...namedItems, ...STATIC_ITEMS, ...symbolItems];
+  const declaredHere = new Set(fileScopeSymbols(text).map(sym => sym.name));
+  const usedItems = usedModulesAt(text, params.position)
+    .flatMap(({ name, isStdlib }) => isStdlib
+      ? MODULE_MEMBER_ITEMS.get(name) ?? []
+      : importedSymbols(text, params.textDocument.uri, name, openText).map(m => symbolItem(m.symbol)))
+    .filter(item => !declaredHere.has(item.label));
+
+  return [...namedItems, ...STATIC_ITEMS, ...symbolItems, ...usedItems];
 }
