@@ -11,15 +11,25 @@
   "engines": {
     "vscode": "^1.80.0"
   },
-  "categories": ["Programming Languages"],
-  "activationEvents": ["onLanguage:gray"],
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:gray"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "languages": [
       {
         "id": "gray",
-        "aliases": ["Grayscale", "gray"],
-        "extensions": [".gray", ".grayscale"],
+        "aliases": [
+          "Grayscale",
+          "gray"
+        ],
+        "extensions": [
+          ".gray",
+          ".grayscale"
+        ],
         "configuration": "./language-configuration.json"
       }
     ],
@@ -33,7 +43,10 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node esbuild.js",
+    "build:native": "scriptc build src/native.ts -o out/grayls --emit=exe",
+    "coverage:native": "scriptc coverage src/native.ts",
     "compile": "tsc -p tsconfig.json",
+    "test": "npm run compile && node --test test/*.test.js",
     "watch": "tsc -watch -p tsconfig.json",
     "package": "vsce package",
     "publish": "vsce publish"
@@ -46,6 +59,7 @@
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.80.0",
     "esbuild": "^0.20.0",
+    "scriptc": "^0.4.6",
     "typescript": "^5.4.0",
     "vscode-languageclient": "^9.0.1"
   }
